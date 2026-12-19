@@ -37,9 +37,9 @@ namespace MemWard
         /// <summary>
         /// Server seconds spanned by one server-time comparison window (see
         /// <see cref="SpeedhackDetector.AddServerTime(double)"/>). Longer windows tolerate more latency
-        /// jitter but detect later. Default 20.
+        /// jitter but detect later. Default 10.
         /// </summary>
-        public double ServerWindowSeconds { get; set; } = 20.0;
+        public double ServerWindowSeconds { get; set; } = 10.0;
 
         /// <summary>
         /// How far the server clock may have moved on between stamping a sample and the client
@@ -156,10 +156,12 @@ namespace MemWard
     /// </para>
     /// <para>
     /// Server check: each server sample pairs a server timestamp with the local monotonic clock at the
-    /// moment it was received. Over windows of <see cref="SpeedhackDetectorOptions.ServerWindowSeconds"/>
-    /// server seconds the local elapsed time is compared with the server elapsed time. Network latency
-    /// only delays a sample, so the server clock at receipt is somewhere between the stamp and the stamp
-    /// plus the latency bound (the round-trip time if you pass one, otherwise
+    /// moment it was received. Samples are grouped into windows of
+    /// <see cref="SpeedhackDetectorOptions.ServerWindowSeconds"/> server seconds, and the least-delayed
+    /// sample of each window (smallest local-minus-server offset plus latency bound) is compared with
+    /// the least-delayed sample of the previous window, so a single late packet does not matter.
+    /// Network latency only delays a sample, so the server clock at receipt is somewhere between the
+    /// stamp and the stamp plus the latency bound (the round-trip time if you pass one, otherwise
     /// <see cref="SpeedhackDetectorOptions.ServerLatencySeconds"/>); a window is a strike only if the
     /// ratio is outside the limits for every server time inside those bounds. Server strikes are
     /// counted separately from wall-clock strikes, with the same ratio limits and strike count.
@@ -197,12 +199,17 @@ namespace MemWard
         private double _lastMonotonicRatio = double.NaN;
         private double _lastEngineRatio = double.NaN;
 
-        private bool _hasServerAnchor;
-        private double _serverAnchor;
-        private double _serverAnchorLatency;
-        private long _serverAnchorMonotonic;
-        private double _serverPrev;
-        private long _serverPrevMonotonic;
+        // Server series: origin of the offsets, the newest sample, the current window and the
+        // least-delayed sample of the current and the previous window.
+        private bool _hasServerOrigin;
+        private double _serverOrigin;
+        private long _serverOriginMonotonic;
+        private double _serverLatest;
+        private long _serverLatestMonotonic;
+        private double _serverWindowStart;
+        private ServerPoint _serverBest;
+        private ServerPoint _serverPrevBest;
+        private bool _hasServerPrevBest;
         private int _serverStrikes;
         private double _lastServerRatio = double.NaN;
 
@@ -346,7 +353,8 @@ namespace MemWard
                 _hasBaseline = false;
                 _strikes = 0;
                 ClearWindow();
-                _hasServerAnchor = false;
+                _hasServerOrigin = false;
+                _hasServerPrevBest = false;
                 _serverStrikes = 0;
             }
         }
@@ -376,13 +384,13 @@ namespace MemWard
         private SpeedhackSampleResult AddServerTimeLocked(double server, double latency, ref Detection? detection)
         {
             long monotonic = _time.MonotonicTicks;
-            if (!_hasServerAnchor)
+            if (!_hasServerOrigin)
             {
-                SetServerAnchor(server, latency, monotonic);
+                StartServerSeries(server, latency, monotonic);
                 return SpeedhackSampleResult.Baseline;
             }
 
-            double dServer = server - _serverPrev;
+            double dServer = server - _serverLatest;
             if (dServer < -_options.MaxServerSampleGapSeconds)
             {
                 // Far older than anything seen: a different server or a restarted server clock.
@@ -395,9 +403,9 @@ namespace MemWard
                 return SpeedhackSampleResult.Ignored;
             }
 
-            double dLocal = (monotonic - _serverPrevMonotonic) / TicksPerSecond;
-            _serverPrev = server;
-            _serverPrevMonotonic = monotonic;
+            double dLocal = (monotonic - _serverLatestMonotonic) / TicksPerSecond;
+            _serverLatest = server;
+            _serverLatestMonotonic = monotonic;
             if (dLocal < 0)
             {
                 return ServerDiscontinuity(server, latency, monotonic);
@@ -415,25 +423,47 @@ namespace MemWard
                 }
             }
 
-            double windowServer = server - _serverAnchor;
-            if (windowServer < _options.ServerWindowSeconds)
+            ServerPoint point = MakeServerPoint(server, latency, monotonic);
+            if (server - _serverWindowStart < _options.ServerWindowSeconds)
             {
+                if (point.Offset + point.Latency < _serverBest.Offset + _serverBest.Latency)
+                {
+                    _serverBest = point;
+                }
+
                 return SpeedhackSampleResult.Accumulating;
             }
 
-            double windowLocal = (monotonic - _serverAnchorMonotonic) / TicksPerSecond;
-            double ratio = windowLocal / windowServer;
+            // This sample opens the next window. Judge the window that just closed against the one
+            // before it, using the least-delayed sample of each. Which samples are compared does not
+            // affect soundness (every pair is judged within its own latency bounds); picking the
+            // tightest ones only makes detection more sensitive.
+            ServerPoint closed = _serverBest;
+            bool hadPrevious = _hasServerPrevBest;
+            ServerPoint previous = _serverPrevBest;
+            _serverPrevBest = closed;
+            _hasServerPrevBest = true;
+            _serverWindowStart = server;
+            _serverBest = point;
 
-            // The server clock at receipt lies in [stamp, stamp + latency] for both ends of the window,
-            // so the true elapsed server time lies in [windowServer - anchorLatency, windowServer + latency].
-            double longest = windowServer + latency;
-            double shortest = windowServer - _serverAnchorLatency;
-            bool tooFast = windowLocal > longest * _options.MaxRatio;
-            bool tooSlow = _options.DetectSlowdown && shortest > 0 && windowLocal < shortest * _options.MinRatio;
+            double span = closed.Server - previous.Server;
+            if (!hadPrevious || span < _options.ServerWindowSeconds / 2)
+            {
+                // The two best samples are too close together to say much; wait for the next window.
+                return SpeedhackSampleResult.Accumulating;
+            }
 
-            SetServerAnchor(server, latency, monotonic);
+            double local = (closed.Monotonic - previous.Monotonic) / TicksPerSecond;
+            double ratio = local / span;
             _lastServerRatio = ratio;
 
+            // Latency only delays a sample, so the server clock at receipt lies in
+            // [stamp, stamp + latency]; the true server span lies in
+            // [span - previous.Latency, span + closed.Latency]. Strike only outside all of it.
+            double longest = span + closed.Latency;
+            double shortest = span - previous.Latency;
+            bool tooFast = local > longest * _options.MaxRatio;
+            bool tooSlow = _options.DetectSlowdown && shortest > 0 && local < shortest * _options.MinRatio;
             if (!tooFast && !tooSlow)
             {
                 _serverStrikes = 0;
@@ -452,7 +482,7 @@ namespace MemWard
                 ["clock"] = "monotonic",
                 ["reference"] = "server",
                 ["ratio"] = ratio.ToString("0.###", CultureInfo.InvariantCulture),
-                ["windowSeconds"] = windowServer.ToString("0.###", CultureInfo.InvariantCulture),
+                ["windowSeconds"] = span.ToString("0.###", CultureInfo.InvariantCulture),
             };
             detection = new Detection(
                 DetectionKind.SpeedHack,
@@ -470,19 +500,30 @@ namespace MemWard
         private SpeedhackSampleResult ServerDiscontinuity(double server, double latency, long monotonic)
         {
             _serverStrikes = 0;
-            SetServerAnchor(server, latency, monotonic);
+            StartServerSeries(server, latency, monotonic);
             return SpeedhackSampleResult.Discontinuity;
         }
 
-        private void SetServerAnchor(double server, double latency, long monotonic)
+        private void StartServerSeries(double server, double latency, long monotonic)
         {
-            _hasServerAnchor = true;
-            _serverAnchor = server;
-            _serverAnchorLatency = latency;
-            _serverAnchorMonotonic = monotonic;
-            _serverPrev = server;
-            _serverPrevMonotonic = monotonic;
+            _hasServerOrigin = true;
+            _serverOrigin = server;
+            _serverOriginMonotonic = monotonic;
+            _serverLatest = server;
+            _serverLatestMonotonic = monotonic;
+            _serverWindowStart = server;
+            _serverBest = MakeServerPoint(server, latency, monotonic);
+            _hasServerPrevBest = false;
         }
+
+        // Offsets are relative to the series origin so that large server epochs (e.g. Unix time)
+        // do not cost precision.
+        private ServerPoint MakeServerPoint(double server, double latency, long monotonic) =>
+            new ServerPoint(
+                server,
+                latency,
+                monotonic,
+                ((monotonic - _serverOriginMonotonic) / TicksPerSecond) - (server - _serverOrigin));
 
         private SpeedhackSampleResult SampleLocked(double engineSeconds, ref Detection? detection)
         {
@@ -632,6 +673,27 @@ namespace MemWard
             _windowMonotonic = 0;
             _windowEngine = 0;
             _windowHasEngine = true;
+        }
+
+        /// <summary>One server sample: when the client received it and how delayed it could have been.</summary>
+        private readonly struct ServerPoint
+        {
+            public ServerPoint(double server, double latency, long monotonic, double offset)
+            {
+                Server = server;
+                Latency = latency;
+                Monotonic = monotonic;
+                Offset = offset;
+            }
+
+            public double Server { get; }
+
+            public double Latency { get; }
+
+            public long Monotonic { get; }
+
+            /// <summary>Local minus server elapsed time since the series origin; network delay only increases it.</summary>
+            public double Offset { get; }
         }
     }
 }
