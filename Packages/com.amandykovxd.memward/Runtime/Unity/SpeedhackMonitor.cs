@@ -9,7 +9,9 @@ namespace MemWard.Unity
     /// Runs a <see cref="SpeedhackDetector"/> every frame, comparing the monotonic clock and
     /// <c>Time.realtimeSinceStartupAsDouble</c> against the wall clock. Detections go to
     /// <see cref="DetectionHub.Default"/>, the <see cref="Detected"/> C# event and the
-    /// <see cref="OnSpeedhackDetected"/> UnityEvent (which receives the measured ratio).
+    /// <see cref="OnSpeedhackDetected"/> UnityEvent (which receives the measured ratio). If the game
+    /// receives server timestamps, pass them to <see cref="AddServerTime(double)"/> so the monotonic
+    /// clock is also checked against server time.
     /// </summary>
     /// <remarks>
     /// The detector is reset when the application is paused or resumed (mobile backgrounding), when
@@ -50,6 +52,17 @@ namespace MemWard.Unity
         [SerializeField]
         private float _maxSampleGapSeconds = 2f;
 
+        [Header("Server time")]
+        [Tooltip("Server seconds per server-time comparison window.")]
+        [Min(1f)]
+        [SerializeField]
+        private float _serverWindowSeconds = 10f;
+
+        [Tooltip("Assumed worst-case delay of a server timestamp when no round-trip time is passed.")]
+        [Min(0f)]
+        [SerializeField]
+        private float _serverLatencySeconds = 0.5f;
+
         [Header("Clocks")]
         [Tooltip("Also compare Unity's realtime clock, not just the OS monotonic clock.")]
         [SerializeField]
@@ -87,9 +100,25 @@ namespace MemWard.Unity
                 DetectSlowdown = _detectSlowdown,
                 StrikesToDetect = _strikesToDetect,
                 MaxSampleGapSeconds = _maxSampleGapSeconds,
+                ServerWindowSeconds = _serverWindowSeconds,
+                ServerLatencySeconds = _serverLatencySeconds,
             });
             _detector.Detected += HandleDetected;
         }
+
+        /// <summary>
+        /// Feeds a trusted server timestamp, in seconds, as soon as the message carrying it arrives.
+        /// Ignored until the component has been enabled.
+        /// </summary>
+        public SpeedhackSampleResult AddServerTime(double serverSeconds) =>
+            _detector?.AddServerTime(serverSeconds) ?? SpeedhackSampleResult.Ignored;
+
+        /// <summary>
+        /// Feeds a trusted server timestamp together with the measured round-trip time of the request
+        /// it answered. Ignored until the component has been enabled.
+        /// </summary>
+        public SpeedhackSampleResult AddServerTime(double serverSeconds, double roundTripSeconds) =>
+            _detector?.AddServerTime(serverSeconds, roundTripSeconds) ?? SpeedhackSampleResult.Ignored;
 
         private void OnEnable()
         {

@@ -12,6 +12,7 @@ Client-side anti-tamper building blocks for Unity games, MIT licensed:
   PlayerPrefs or file backends, device-bound keys, schema migrations and optional rollback detection.
 - **Speedhack detection** (`SpeedhackDetector`, `SpeedhackMonitor`). Compares the clocks a speed
   hack usually manipulates against the wall clock, with handling for pauses, suspend and NTP steps.
+  If your game talks to a server, it can also check the local clock against server timestamps.
 - **One detection API** (`DetectionHub`, `IDetectionSink`). Every component reports here, and you
   decide what to do: log it, send it to your server, or ignore it.
 
@@ -34,13 +35,15 @@ those take more than a few minutes, and tells you when someone tries.
 | Edit, swap, truncate or reorder bytes in a save, or copy it between slots or devices | Rejected (`Tampered`) and reported. |
 | Restore an older copy of their own save | Detected only if a rollback anchor is configured *and* not restored too (`RolledBack`). |
 | Enable a timer speed hack that hooks QueryPerformanceCounter/GetTickCount (or the platform equivalents) | Detected within about 10 s with the defaults (`SpeedHack`). |
+| Speed up every local clock consistently, including the wall clock | Not visible on the client alone. Detected if you feed server timestamps: 1.5x and 2x within 34 s in the simulations below, with 20-150 ms latency (`SpeedHack`, `reference=server`). |
 
 MemWard **does not** protect against an attacker who reads this source code (it is public),
 decompiles your game to extract the signing key, attaches a debugger, patches your binary or IL,
-hooks every clock consistently, or edits values server-side. **No client-side library can.** If
-something matters (currency, ranked results, purchases), the server must be the authority. Treat
-detections as signals to aggregate on a server, not as proof to punish on the client. False
-positives are possible, notably from badly behaved system clocks.
+hooks every clock consistently (unless you check against server time), or edits values
+server-side. **No client-side library can.** If something matters (currency, ranked results,
+purchases), the server must be the authority. Treat detections as signals to aggregate on a
+server, not as proof to punish on the client. False positives are possible, notably from badly
+behaved system clocks.
 
 Other limits:
 
@@ -178,6 +181,67 @@ monotonic clocks that stop during sleep), wall-clock steps and NTP slew are hand
 simulate each case without sleeping. A hack toggled every other window evades the default
 two-strike rule; `StrikesToDetect = 1` catches it, at the cost of more false-positive risk.
 
+#### Checking against server time
+
+A tool that speeds up every clock on the device, wall clock included, keeps all the local ratios
+at 1. Only a clock the player does not control can catch it. If your server sends its time (a
+match heartbeat, a ping reply, a state snapshot), pass it in as soon as the message arrives:
+
+```csharp
+// serverSeconds: the server's clock when it sent the message, in seconds, any origin.
+void OnHeartbeat(double serverSeconds) => detector.AddServerTime(serverSeconds);
+
+// Better, if you measure the round trip of a request the server answered:
+void OnPong(double serverSeconds, double roundTripSeconds) =>
+    detector.AddServerTime(serverSeconds, roundTripSeconds);
+```
+
+`SpeedhackMonitor` has the same two methods. The detector groups server samples into 10-second
+windows (`ServerWindowSeconds`), keeps the least-delayed sample of each, and compares how much
+monotonic time passed between those samples with how much server time passed. Network delay can
+only make a sample look late, so the server time at arrival is taken to be anywhere between the
+stamp and the stamp plus the latency bound (the round-trip time if you pass one, otherwise
+`ServerLatencySeconds`, 0.5 s). A window only counts as a strike if the ratio is out of range for
+every value in that range. Holding packets back cannot hide a speedup; it only makes the client
+look further ahead. Server strikes are counted separately from wall-clock strikes but use the same
+`MaxRatio`, `MinRatio`, `DetectSlowdown` and `StrikesToDetect`. Detections carry
+`reference=server` (wall-clock ones carry `reference=wall`).
+
+Gaps of more than 15 s between server samples (`MaxServerSampleGapSeconds`: lost connection,
+suspended app) start over, unless the local clock ran ahead during the gap. Duplicate and
+out-of-order samples are ignored. `Reset()` also drops the server reference; call it when the
+client switches servers.
+
+Measured by running the network simulator from
+[`SpeedhackServerTimeTests`](tests/MemWard.Core.Tests/SpeedhackServerTimeTests.cs) over 200
+random seeds per row (default options, one heartbeat per second; the round-trip time is the
+one-way delay plus a second delay drawn from the same range). Honest clients, 10 minutes each:
+
+| One-way delay | Detections, no RTT passed | Detections, RTT passed |
+|---|---|---|
+| 20-150 ms | 0 | 0 |
+| 50 ms - 3 s (packets often reordered) | 0 | 0 |
+| 50 ms, but every 7th packet 8 s late | 0 | 0 |
+| 20-150 ms, 5% of packets 2-10 s late | 0 | 0 |
+| 0-5 s | 6 (in 2,000 simulated minutes) | 0 |
+| 0-8 s | 83 | 0 |
+
+Time from turning a hack on to the first detection (median / slowest of 200, cut off at 300 s).
+The RTT the client passes is measured with its own clock, so the hack inflates it too:
+
+| Hack | 20-150 ms, no RTT | 20-150 ms, RTT | 50 ms - 3 s, no RTT | 50 ms - 3 s, RTT |
+|---|---|---|---|---|
+| 2x | 28 s / 34 s | 27 s / 34 s | 28 s / 37 s | 31 s / 62 s |
+| 1.5x | 29 s / 34 s | 28 s / 34 s | 28 s / 48 s | 38 s / 168 s |
+| 1.3x | 31 s / 37 s | 30 s / 36 s | 32 s / 61 s | 192 of 200 found, median 99 s |
+| 1.2x | 17 of 200 found | 32 s / 39 s | 195 of 200 found, median 71 s | 18 of 200 found |
+| 0.5x (slow motion) | 21 s / 27 s | 21 s / 27 s | 24 s / 32 s | 25 s / 34 s |
+
+Without an RTT the 0.5 s latency assumption is too loose to separate 1.2x from the 1.15x limit
+(`MaxRatio`) over a 10 s window. A 1.15x hack sits on that limit and was not detected in any of
+the 200 runs with 20-150 ms latency. If your network can delay packets by several seconds, pass
+round-trip times; if it is fast, passing them also catches smaller speedups.
+
 ### Testing your own responses
 
 `MemWard.Testing` contains `RecordingSink`, `ManualTimeSource` and `TamperSimulator`.
@@ -186,11 +250,13 @@ can unit-test what your game does on a detection.
 
 ## What is verified
 
-- **138 tests** (xUnit + FsCheck): 131 for the core and 7 for `ProtectedVector3`. They cover
+- **163 tests** (xUnit + FsCheck): 156 for the core and 7 for `ProtectedVector3`. They cover
   property-based round-trips for every type, deterministic detection of any single-field edit,
   an exhaustive single-bit-flip sweep over a signed save, every truncation length, malformed but
   validly signed bodies, rollback, migration, key rotation, and simulated clocks for the speedhack
-  detector (hitches, suspend, NTP steps, 1.5x to 1000x speedups, slow motion).
+  detector (hitches, suspend, NTP steps, 1.5x to 1000x speedups, slow motion) and its
+  server-time check (latency jitter, reordering, lag spikes, outages, 1.5x/2x/0.5x hacks that
+  scale every local clock).
 - CI on Ubuntu, Windows and macOS: build with analyzers and warnings as errors, nullable enabled,
   `dotnet format --verify-no-changes`, and a check that every package asset has a `.meta` file.
   Actions are pinned by SHA and run with `permissions: contents: read`.
@@ -230,7 +296,6 @@ Good first issues and help wanted:
 - [#7](https://github.com/amandykovxd/memward/issues/7) Optional throttling of repeated detections, *good first issue*
 - [#8](https://github.com/amandykovxd/memward/issues/8) Unity Test Framework tests, *help wanted*
 - [#9](https://github.com/amandykovxd/memward/issues/9) Run core tests on net8.0/Mono, *good first issue*
-- [#10](https://github.com/amandykovxd/memward/issues/10) Trusted server-time reference for the speedhack detector
 - [#11](https://github.com/amandykovxd/memward/issues/11) Adapter for the anticheat telemetry receiver
 
 ## Building
