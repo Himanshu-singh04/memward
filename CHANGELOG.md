@@ -30,4 +30,7 @@ All notable changes to this project are documented here. The format follows
 - The Unity layer has not been run inside the Unity editor, a player or IL2CPP (#4).
 - No benchmarks yet (#5).
 
+### Changed
+- Run the core test project on both .NET 8 and .NET 10 (#9).
+
 [Unreleased]: https://github.com/amandykovxd/memward/commits/main
