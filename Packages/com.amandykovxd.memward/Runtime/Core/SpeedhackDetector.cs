@@ -34,6 +34,26 @@ namespace MemWard
         /// </summary>
         public double MaxSampleGapSeconds { get; set; } = 2.0;
 
+        /// <summary>
+        /// Server seconds spanned by one server-time comparison window (see
+        /// <see cref="SpeedhackDetector.AddServerTime(double)"/>). Longer windows tolerate more latency
+        /// jitter but detect later. Default 20.
+        /// </summary>
+        public double ServerWindowSeconds { get; set; } = 20.0;
+
+        /// <summary>
+        /// How far the server clock may have moved on between stamping a sample and the client
+        /// receiving it, used when no round-trip time is passed. Default 0.5.
+        /// </summary>
+        public double ServerLatencySeconds { get; set; } = 0.5;
+
+        /// <summary>
+        /// If two consecutive server samples are further apart than this (in server time), the gap is
+        /// treated as lost connectivity or a suspended app and the server window is discarded, unless
+        /// the local clock ran ahead of the server during the gap. Default 15.
+        /// </summary>
+        public double MaxServerSampleGapSeconds { get; set; } = 15.0;
+
         internal SpeedhackDetectorOptions Validate()
         {
             if (!(WindowSeconds > 0) || double.IsInfinity(WindowSeconds))
@@ -61,6 +81,21 @@ namespace MemWard
                 throw new ArgumentOutOfRangeException(nameof(MaxSampleGapSeconds), "Gap must be a positive number of seconds.");
             }
 
+            if (!(ServerWindowSeconds > 0) || double.IsInfinity(ServerWindowSeconds))
+            {
+                throw new ArgumentOutOfRangeException(nameof(ServerWindowSeconds), "Server window must be a positive number of seconds.");
+            }
+
+            if (!(ServerLatencySeconds >= 0) || double.IsInfinity(ServerLatencySeconds))
+            {
+                throw new ArgumentOutOfRangeException(nameof(ServerLatencySeconds), "Server latency must be zero or a positive number of seconds.");
+            }
+
+            if (!(MaxServerSampleGapSeconds > 0) || double.IsInfinity(MaxServerSampleGapSeconds))
+            {
+                throw new ArgumentOutOfRangeException(nameof(MaxServerSampleGapSeconds), "Server gap must be a positive number of seconds.");
+            }
+
             return new SpeedhackDetectorOptions
             {
                 WindowSeconds = WindowSeconds,
@@ -69,6 +104,9 @@ namespace MemWard
                 DetectSlowdown = DetectSlowdown,
                 StrikesToDetect = StrikesToDetect,
                 MaxSampleGapSeconds = MaxSampleGapSeconds,
+                ServerWindowSeconds = ServerWindowSeconds,
+                ServerLatencySeconds = ServerLatencySeconds,
+                MaxServerSampleGapSeconds = MaxServerSampleGapSeconds,
             };
         }
     }
@@ -93,20 +131,38 @@ namespace MemWard
 
         /// <summary>A window completed and the strike limit was reached; a detection was reported.</summary>
         Detected = 5,
+
+        /// <summary>
+        /// A server sample was not newer than the previous one (duplicate or out-of-order packet) and
+        /// was ignored. Only returned by <see cref="SpeedhackDetector.AddServerTime(double)"/>.
+        /// </summary>
+        Ignored = 6,
     }
 
     /// <summary>
     /// Detects speed hacks by comparing how fast several clocks advance: a monotonic clock
     /// (<see cref="System.Diagnostics.Stopwatch"/>) and, optionally, an engine clock you pass in
     /// (e.g. Unity's <c>Time.realtimeSinceStartupAsDouble</c>) are each compared against the wall
-    /// clock (<see cref="DateTime.UtcNow"/>) over windows of several seconds.
+    /// clock (<see cref="DateTime.UtcNow"/>) over windows of several seconds. If the game talks to a
+    /// server, timestamps fed through <see cref="AddServerTime(double)"/> are used as a second,
+    /// trusted reference for the monotonic clock.
     /// </summary>
     /// <remarks>
     /// <para>
     /// Typical speed hacks hook the high-resolution timers a game uses (QueryPerformanceCounter,
     /// GetTickCount, mach_absolute_time, clock_gettime) but leave the wall clock alone, so the ratio
     /// between them drifts far from 1. A tool that scales every clock consistently is not detectable
-    /// on the client; compare against server time for anything that matters.
+    /// on the client; feed server timestamps to <see cref="AddServerTime(double)"/> to catch those.
+    /// </para>
+    /// <para>
+    /// Server check: each server sample pairs a server timestamp with the local monotonic clock at the
+    /// moment it was received. Over windows of <see cref="SpeedhackDetectorOptions.ServerWindowSeconds"/>
+    /// server seconds the local elapsed time is compared with the server elapsed time. Network latency
+    /// only delays a sample, so the server clock at receipt is somewhere between the stamp and the stamp
+    /// plus the latency bound (the round-trip time if you pass one, otherwise
+    /// <see cref="SpeedhackDetectorOptions.ServerLatencySeconds"/>); a window is a strike only if the
+    /// ratio is outside the limits for every server time inside those bounds. Server strikes are
+    /// counted separately from wall-clock strikes, with the same ratio limits and strike count.
     /// </para>
     /// <para>
     /// False-positive handling: frame hitches advance every clock together and are ignored; gaps larger
@@ -140,6 +196,15 @@ namespace MemWard
         private int _strikes;
         private double _lastMonotonicRatio = double.NaN;
         private double _lastEngineRatio = double.NaN;
+
+        private bool _hasServerAnchor;
+        private double _serverAnchor;
+        private double _serverAnchorLatency;
+        private long _serverAnchorMonotonic;
+        private double _serverPrev;
+        private long _serverPrevMonotonic;
+        private int _serverStrikes;
+        private double _lastServerRatio = double.NaN;
 
         /// <summary>Creates a detector.</summary>
         /// <param name="options">Tuning; copied and validated. <c>null</c> uses defaults.</param>
@@ -179,6 +244,32 @@ namespace MemWard
             }
         }
 
+        /// <summary>
+        /// Monotonic/server ratio of the last completed server window, or NaN if none completed yet.
+        /// </summary>
+        public double LastServerRatio
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return _lastServerRatio;
+                }
+            }
+        }
+
+        /// <summary>Current number of consecutive suspicious server windows.</summary>
+        public int ServerStrikes
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return _serverStrikes;
+                }
+            }
+        }
+
         /// <summary>Current number of consecutive suspicious windows.</summary>
         public int Strikes
         {
@@ -206,8 +297,47 @@ namespace MemWard
         }
 
         /// <summary>
-        /// Forgets the baseline, the current window and the strike count. Call it when you know time
-        /// is about to jump, e.g. when the app is paused or resumed.
+        /// Adds a trusted server timestamp, in seconds (any origin; only differences matter), using
+        /// <see cref="SpeedhackDetectorOptions.ServerLatencySeconds"/> as the latency bound. Call it as
+        /// soon as a message carrying the server's clock arrives, e.g. a match heartbeat.
+        /// </summary>
+        /// <param name="serverSeconds">The server's clock when it sent the message.</param>
+        public SpeedhackSampleResult AddServerTime(double serverSeconds) =>
+            AddServerTime(serverSeconds, _options.ServerLatencySeconds);
+
+        /// <summary>
+        /// Adds a trusted server timestamp with a measured latency bound, typically the round-trip
+        /// time of the request the server answered. Tighter bounds allow a more precise comparison.
+        /// </summary>
+        /// <param name="serverSeconds">The server's clock when it sent the message, in seconds (any origin).</param>
+        /// <param name="latencySeconds">Upper bound on how long the message took to arrive, e.g. the measured round-trip time.</param>
+        public SpeedhackSampleResult AddServerTime(double serverSeconds, double latencySeconds)
+        {
+            if (double.IsNaN(serverSeconds) || double.IsInfinity(serverSeconds))
+            {
+                throw new ArgumentOutOfRangeException(nameof(serverSeconds), "Server time must be finite.");
+            }
+
+            if (!(latencySeconds >= 0) || double.IsInfinity(latencySeconds))
+            {
+                throw new ArgumentOutOfRangeException(nameof(latencySeconds), "Latency must be zero or a positive number of seconds.");
+            }
+
+            Detection? detection = null;
+            SpeedhackSampleResult result;
+            lock (_gate)
+            {
+                result = AddServerTimeLocked(serverSeconds, latencySeconds, ref detection);
+            }
+
+            Publish(detection);
+            return result;
+        }
+
+        /// <summary>
+        /// Forgets the baseline, the current windows and the strike counts, including the server
+        /// reference. Call it when you know time is about to jump, e.g. when the app is paused or
+        /// resumed, or when the client reconnects to a different server.
         /// </summary>
         public void Reset()
         {
@@ -216,6 +346,8 @@ namespace MemWard
                 _hasBaseline = false;
                 _strikes = 0;
                 ClearWindow();
+                _hasServerAnchor = false;
+                _serverStrikes = 0;
             }
         }
 
@@ -228,13 +360,128 @@ namespace MemWard
                 result = SampleLocked(engineSeconds, ref detection);
             }
 
+            Publish(detection);
+            return result;
+        }
+
+        private void Publish(Detection? detection)
+        {
             if (detection != null)
             {
                 _hub.Report(detection);
                 Detected?.Invoke(detection);
             }
+        }
 
-            return result;
+        private SpeedhackSampleResult AddServerTimeLocked(double server, double latency, ref Detection? detection)
+        {
+            long monotonic = _time.MonotonicTicks;
+            if (!_hasServerAnchor)
+            {
+                SetServerAnchor(server, latency, monotonic);
+                return SpeedhackSampleResult.Baseline;
+            }
+
+            double dServer = server - _serverPrev;
+            if (dServer < -_options.MaxServerSampleGapSeconds)
+            {
+                // Far older than anything seen: a different server or a restarted server clock.
+                return ServerDiscontinuity(server, latency, monotonic);
+            }
+
+            if (dServer <= 0)
+            {
+                // Duplicate or reordered packet. It says nothing new, so leave the window alone.
+                return SpeedhackSampleResult.Ignored;
+            }
+
+            double dLocal = (monotonic - _serverPrevMonotonic) / TicksPerSecond;
+            _serverPrev = server;
+            _serverPrevMonotonic = monotonic;
+            if (dLocal < 0)
+            {
+                return ServerDiscontinuity(server, latency, monotonic);
+            }
+
+            if (dServer > _options.MaxServerSampleGapSeconds)
+            {
+                // Lost connectivity or a suspended app: on mobile the monotonic clock stops while the
+                // device sleeps and no heartbeats arrive. That makes the local clock fall behind, never
+                // run ahead, so a local clock ahead of the server is still evidence.
+                double allowed = ((dServer + latency) * _options.MaxRatio) + GapSlackSeconds;
+                if (dLocal <= allowed)
+                {
+                    return ServerDiscontinuity(server, latency, monotonic);
+                }
+            }
+
+            double windowServer = server - _serverAnchor;
+            if (windowServer < _options.ServerWindowSeconds)
+            {
+                return SpeedhackSampleResult.Accumulating;
+            }
+
+            double windowLocal = (monotonic - _serverAnchorMonotonic) / TicksPerSecond;
+            double ratio = windowLocal / windowServer;
+
+            // The server clock at receipt lies in [stamp, stamp + latency] for both ends of the window,
+            // so the true elapsed server time lies in [windowServer - anchorLatency, windowServer + latency].
+            double longest = windowServer + latency;
+            double shortest = windowServer - _serverAnchorLatency;
+            bool tooFast = windowLocal > longest * _options.MaxRatio;
+            bool tooSlow = _options.DetectSlowdown && shortest > 0 && windowLocal < shortest * _options.MinRatio;
+
+            SetServerAnchor(server, latency, monotonic);
+            _lastServerRatio = ratio;
+
+            if (!tooFast && !tooSlow)
+            {
+                _serverStrikes = 0;
+                return SpeedhackSampleResult.WindowOk;
+            }
+
+            _serverStrikes++;
+            if (_serverStrikes < _options.StrikesToDetect)
+            {
+                return SpeedhackSampleResult.Strike;
+            }
+
+            _serverStrikes = 0;
+            var data = new Dictionary<string, string>(4, StringComparer.Ordinal)
+            {
+                ["clock"] = "monotonic",
+                ["reference"] = "server",
+                ["ratio"] = ratio.ToString("0.###", CultureInfo.InvariantCulture),
+                ["windowSeconds"] = windowServer.ToString("0.###", CultureInfo.InvariantCulture),
+            };
+            detection = new Detection(
+                DetectionKind.SpeedHack,
+                nameof(SpeedhackDetector),
+                string.Format(
+                    CultureInfo.InvariantCulture,
+                    "The monotonic clock ran at {0:0.###}x server-time speed for {1} consecutive windows.",
+                    ratio,
+                    _options.StrikesToDetect),
+                new DateTime(_time.UtcTicks, DateTimeKind.Utc),
+                data);
+            return SpeedhackSampleResult.Detected;
+        }
+
+        private SpeedhackSampleResult ServerDiscontinuity(double server, double latency, long monotonic)
+        {
+            _serverStrikes = 0;
+            SetServerAnchor(server, latency, monotonic);
+            return SpeedhackSampleResult.Discontinuity;
+        }
+
+        private void SetServerAnchor(double server, double latency, long monotonic)
+        {
+            _hasServerAnchor = true;
+            _serverAnchor = server;
+            _serverAnchorLatency = latency;
+            _serverAnchorMonotonic = monotonic;
+            _serverPrev = server;
+            _serverPrevMonotonic = monotonic;
         }
 
         private SpeedhackSampleResult SampleLocked(double engineSeconds, ref Detection? detection)
@@ -328,9 +575,10 @@ namespace MemWard
             }
 
             _strikes = 0;
-            var data = new Dictionary<string, string>(4, StringComparer.Ordinal)
+            var data = new Dictionary<string, string>(6, StringComparer.Ordinal)
             {
                 ["clock"] = clock,
+                ["reference"] = "wall",
                 ["ratio"] = ratio.ToString("0.###", CultureInfo.InvariantCulture),
                 ["monotonicRatio"] = monoRatio.ToString("0.###", CultureInfo.InvariantCulture),
                 ["windowSeconds"] = seconds.ToString("0.###", CultureInfo.InvariantCulture),
