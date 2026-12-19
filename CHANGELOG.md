@@ -17,6 +17,10 @@ All notable changes to this project are documented here. The format follows
   optional signed rollback anchor. In-memory, file and PlayerPrefs backends.
 - `SpeedhackDetector` and the `SpeedhackMonitor` MonoBehaviour: clock-ratio speedhack detection
   that tolerates hitches, suspend/backgrounding, wall-clock steps and NTP slew.
+- `SpeedhackDetector.AddServerTime` (and the same on `SpeedhackMonitor`): checks the monotonic
+  clock against trusted server timestamps, with latency bounds and a least-delayed-sample filter,
+  so hacks that scale every local clock can be detected (#10). Speedhack detections now carry a
+  `reference` entry (`wall` or `server`).
 - Test helpers in `MemWard.Testing`: `RecordingSink`, `ManualTimeSource`, `TamperSimulator`.
 - UPM package `com.amandykovxd.memward` with asmdefs, `.meta` files, inspector drawers for all
   protected types and a Quick Start sample.
